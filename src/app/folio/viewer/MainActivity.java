@@ -649,6 +649,7 @@ public class MainActivity extends Activity {
 
     private void applyDarkModeToPage() {
         if (webView == null) return;
+        webView.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.WHITE);
         String css = isDarkMode()
                 ? "html{background:#121212!important;filter:invert(1) hue-rotate(180deg);}"
                         + "img,video,canvas{filter:invert(1) hue-rotate(180deg);}"
@@ -662,6 +663,7 @@ public class MainActivity extends Activity {
     // ---------- WebView ----------
 
     private void setupWebView() {
+        webView.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.WHITE);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -697,8 +699,17 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                view.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.WHITE);
+                if (isDarkMode()) view.setAlpha(0f);
+                applyDarkModeToPage();
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 applyDarkModeToPage();
+                view.postDelayed(() -> view.setAlpha(1f), 80);
             }
         });
 
