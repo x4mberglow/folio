@@ -259,6 +259,7 @@ public class MainActivity extends Activity {
 
     private void authenticate() {
         if (authInProgress || unlocked || !isLockEnabled()) return;
+        if ("passcode".equals(lockType())) { promptPin(false); return; }
         if (Build.VERSION.SDK_INT < 28) {
             unlock();
             return;
@@ -297,11 +298,128 @@ public class MainActivity extends Activity {
     }
 
 
+
+    private static final String KEY_PIN = "pin_hash";
+
+    private String hashPin(String pin) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(("folio:" + pin).getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) { return pin; }
+    }
+
+private void promptPin(boolean setting) {
+        boolean dark = isDarkMode();
+        android.widget.FrameLayout overlay = new android.widget.FrameLayout(this);
+        int blurRes = getResources().getIdentifier(dark ? "blur_dark" : "blur_light", "drawable", getPackageName());
+        if (blurRes != 0) {
+            android.widget.ImageView bgImg = new android.widget.ImageView(this);
+            bgImg.setImageResource(blurRes);
+            bgImg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            overlay.addView(bgImg, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            overlay.setBackgroundColor(dark ? Color.BLACK : Color.WHITE);
+        }
+        android.widget.LinearLayout col = new android.widget.LinearLayout(this);
+        col.setOrientation(android.widget.LinearLayout.VERTICAL);
+        col.setGravity(android.view.Gravity.CENTER);
+        android.widget.TextView title = new android.widget.TextView(this);
+        title.setText(setting ? "PINを設定" : "PINを入力");
+        title.setTextSize(20);
+        title.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
+        title.setGravity(android.view.Gravity.CENTER);
+        col.addView(title);
+        android.widget.TextView dots = new android.widget.TextView(this);
+        dots.setText("○ ○ ○ ○");
+        dots.setTextSize(28);
+        dots.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
+        dots.setGravity(android.view.Gravity.CENTER);
+        dots.setPadding(0, dp(24), 0, dp(32));
+        col.addView(dots);
+        StringBuilder entered = new StringBuilder();
+        Runnable update = () -> {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 4; i++) {
+                if (i > 0) sb.append(' ');
+                sb.append(i < entered.length() ? '●' : '○');
+            }
+            dots.setText(sb.toString());
+        };
+        String[][] rows = {{"1","2","3"},{"4","5","6"},{"7","8","9"},{"","0","⌫"}};
+        for (String[] row : rows) {
+            android.widget.LinearLayout r = new android.widget.LinearLayout(this);
+            r.setGravity(android.view.Gravity.CENTER);
+            for (String label : row) {
+                android.widget.Button b = new android.widget.Button(this);
+                b.setText(label);
+                b.setTextSize(24);
+                b.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
+                android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                bg.setColor(dark ? Color.argb(40,255,255,255) : Color.argb(25,46,38,41));
+                b.setBackground(bg);
+                android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(dp(72), dp(72));
+                lp.setMargins(dp(12), dp(8), dp(12), dp(8));
+                b.setLayoutParams(lp);
+                if (label.isEmpty()) b.setVisibility(View.INVISIBLE);
+                b.setOnClickListener(v -> {
+                    if ("⌫".equals(label)) {
+                        if (entered.length() > 0) entered.deleteCharAt(entered.length()-1);
+                    } else if (entered.length() < 4) {
+                        entered.append(label);
+                    }
+                    update.run();
+                    if (entered.length() == 4) {
+                        String pin = entered.toString();
+                        ((android.view.ViewGroup) overlay.getParent()).removeView(overlay);
+                        if (setting) {
+                            prefs.edit().putString(KEY_PIN, hashPin(pin)).putString(KEY_LOCK_TYPE, "passcode").apply();
+                            Toast.makeText(this, "画面ロック（PIN）を有効にしました", Toast.LENGTH_SHORT).show();
+                        } else if (hashPin(pin).equals(prefs.getString(KEY_PIN, ""))) {
+                            unlock();
+                        } else {
+                            Toast.makeText(this, "PINが違います", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+                r.addView(b);
+            }
+            col.addView(r);
+        }
+        android.widget.Button cancel = new android.widget.Button(this);
+        cancel.setText("キャンセル");
+        cancel.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
+        cancel.setBackgroundColor(Color.TRANSPARENT);
+        cancel.setOnClickListener(v -> ((android.view.ViewGroup) overlay.getParent()).removeView(overlay));
+        col.addView(cancel);
+        overlay.addView(col, new android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        rootFrame.addView(overlay, new android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
     private void showLockTypeMenu() {
-        boolean next = !isLockEnabled();
-        prefs.edit().putString(KEY_LOCK_TYPE, next ? "biometric" : "none").apply();
-        Toast.makeText(this, next ? "画面ロックを有効にしました" : "画面ロックを無効にしました",
-                Toast.LENGTH_SHORT).show();
+        String[] items = {"オフ", "PIN", "生体認証"};
+        int checked = "passcode".equals(lockType()) ? 1 : ("biometric".equals(lockType()) ? 2 : 0);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("画面ロック")
+            .setSingleChoiceItems(items, checked, (d, which) -> {
+                d.dismiss();
+                if (which == 0) {
+                    prefs.edit().putString(KEY_LOCK_TYPE, "none").apply();
+                    Toast.makeText(this, "画面ロックを無効にしました", Toast.LENGTH_SHORT).show();
+                } else if (which == 1) {
+                    promptPin(true);
+                } else {
+                    prefs.edit().putString(KEY_LOCK_TYPE, "biometric").apply();
+                    Toast.makeText(this, "画面ロック（生体認証）を有効にしました", Toast.LENGTH_SHORT).show();
+                }
+            })
+            .show();
     }
 
     // ---------- Menu / dark mode ----------
@@ -309,7 +427,7 @@ public class MainActivity extends Activity {
     private void showMenu(View anchor) {
         PopupMenu menu = new PopupMenu(this, anchor);
         menu.getMenu().add(0, 3, 2, isDarkMode() ? "ダークモード: オン" : "ダークモード: オフ");
-        menu.getMenu().add(0, 4, 3, isLockEnabled() ? "画面ロック: オン" : "画面ロック: オフ");
+        menu.getMenu().add(0, 4, 3, "画面ロック: " + lockTypeLabel());
         menu.getMenu().add(0, 5, 4, "アップデートを確認");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
