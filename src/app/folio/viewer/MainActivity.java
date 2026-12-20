@@ -56,7 +56,6 @@ public class MainActivity extends Activity {
     private static final String KEY_DARK = "dark_mode";
     private static final String KEY_LOCK = "lock_enabled";
     private static final String KEY_BLUR = "recents_blur";
-    private static final String KEY_PASSCODE = "passcode_hash";
     private static final String KEY_LOCK_TYPE = "lock_type";
     private static final String UPDATE_API =
             "https://api.github.com/repos/x4mberglow/folio/releases/latest";
@@ -67,10 +66,10 @@ public class MainActivity extends Activity {
     private TextView titleView;
     private FrameLayout contentFrame;
     private LinearLayout lockScreen;
-    private Button unlockButton;
-    private Button passcodeButton;
     private android.widget.ImageView blurOverlay;
+    private android.graphics.Bitmap cachedBlur;
     private FrameLayout rootFrame;
+    private LinearLayout rootLayout;
     private ValueCallback<Uri[]> filePathCallback;
     private SharedPreferences prefs;
     private boolean unlocked = false;
@@ -82,8 +81,9 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
         LinearLayout root = new LinearLayout(this);
+        rootLayout = root;
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#F7F9FC"));
+        root.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.parseColor("#F7F9FC"));
 
         toolbar = new LinearLayout(this);
         toolbar.setOrientation(LinearLayout.HORIZONTAL);
@@ -162,11 +162,7 @@ public class MainActivity extends Activity {
         layout.setGravity(Gravity.CENTER);
         layout.setPadding(dp(32), dp(32), dp(32), dp(32));
         layout.setOnClickListener(v -> {
-            if ("pin".equals(lockType()) || "passcode".equals(lockType())) {
-                promptPasscode(false);
-            } else {
-                authenticate();
-            }
+            authenticate();
         });
 
         TextView label = new TextView(this);
@@ -252,7 +248,7 @@ public class MainActivity extends Activity {
     }
 
     private void unlock() {
-        if (blurOverlay != null) blurOverlay.setVisibility(View.GONE);
+        if (blurOverlay != null) { blurOverlay.removeCallbacks(blurRunnable); blurOverlay.setVisibility(View.GONE); }
         unlocked = true;
         authInProgress = false;
         lockScreen.setVisibility(View.GONE);
@@ -300,123 +296,6 @@ public class MainActivity extends Activity {
                 });
     }
 
-
-    private boolean hasPasscode() {
-        return prefs.getString(KEY_PASSCODE, null) != null;
-    }
-
-    private String hashPasscode(String code) {
-        try {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(("folio:" + code).getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : digest) sb.append(String.format("%02x", b));
-            return sb.toString();
-        } catch (Exception e) {
-            return code;
-        }
-    }
-
-    private void promptPasscode(boolean setting) {
-        if (!setting && !"passcode".equals(lockType())) return;
-        if (!setting && !hasPasscode()) {
-            Toast.makeText(this, "PINが設定されていません", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (blurOverlay != null) blurOverlay.setVisibility(View.GONE);
-        StringBuilder entered = new StringBuilder();
-        FrameLayout overlay = new FrameLayout(this);
-        overlay.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.WHITE);
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setGravity(Gravity.CENTER);
-        layout.setPadding(dp(24), dp(24), dp(24), dp(16));
-        TextView title = new TextView(this);
-        title.setText(setting ? "PINを設定" : "PINを入力");
-        title.setTextSize(20);
-        title.setTextColor(isDarkMode() ? Color.WHITE : Color.parseColor("#2E2629"));
-        title.setGravity(Gravity.CENTER);
-        layout.addView(title);
-        TextView dots = new TextView(this);
-        dots.setTextSize(28);
-        dots.setTextColor(isDarkMode() ? Color.WHITE : Color.parseColor("#2E2629"));
-        dots.setGravity(Gravity.CENTER);
-        dots.setPadding(0, dp(12), 0, dp(16));
-        layout.addView(dots);
-        Runnable updateDots = () -> {
-            StringBuilder d = new StringBuilder();
-            for (int i = 0; i < 4; i++) {
-                d.append(i < entered.length() ? "●" : "○");
-                if (i < 3) d.append("  ");
-            }
-            dots.setText(d.toString());
-        };
-        updateDots.run();
-        String[][] rows = {{"1","2","3"},{"4","5","6"},{"7","8","9"},{"","0","⌫"}};
-        for (String[] row : rows) {
-            LinearLayout rowLayout = new LinearLayout(this);
-            rowLayout.setOrientation(LinearLayout.HORIZONTAL);
-            rowLayout.setGravity(Gravity.CENTER);
-            for (String label : row) {
-                Button b = new Button(this);
-                b.setText(label);
-                b.setTextSize(24);
-                b.setTextColor(isDarkMode() ? Color.WHITE : Color.parseColor("#2E2629"));
-                android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-                bg.setColor(isDarkMode() ? Color.argb(70, 255, 255, 255) : Color.argb(28, 46, 38, 41));
-                b.setBackground(bg);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(72));
-                lp.setMargins(dp(10), dp(8), dp(10), dp(8));
-                b.setLayoutParams(lp);
-                if (label.isEmpty()) {
-                    b.setVisibility(View.INVISIBLE);
-                } else {
-                    b.setOnClickListener(v -> {
-                        if ("⌫".equals(label)) {
-                            if (entered.length() > 0) entered.deleteCharAt(entered.length() - 1);
-                        } else if (entered.length() < 4) {
-                            entered.append(label);
-                        }
-                        updateDots.run();
-                        if (entered.length() == 4) {
-                            String code = entered.toString();
-                            if (setting) {
-                                prefs.edit().putString(KEY_PASSCODE, hashPasscode(code))
-                                        .putString(KEY_LOCK_TYPE, "passcode").apply();
-                                Toast.makeText(this, "画面ロック: PIN（4桁）", Toast.LENGTH_SHORT).show();
-                                rootFrame.removeView(overlay);
-                                blurOverlay.setVisibility(View.GONE);
-                            } else if (hashPasscode(code).equals(prefs.getString(KEY_PASSCODE, ""))) {
-                                rootFrame.removeView(overlay);
-                                blurOverlay.setVisibility(View.GONE);
-                                unlock();
-                            } else {
-                                Toast.makeText(this, "PINが違います", Toast.LENGTH_SHORT).show();
-                                entered.setLength(0);
-                                updateDots.run();
-                            }
-                        }
-                    });
-                }
-                rowLayout.addView(b);
-            }
-            layout.addView(rowLayout);
-        }
-        Button cancel = new Button(this);
-        cancel.setText("キャンセル");
-        cancel.setTextColor(isDarkMode() ? Color.WHITE : Color.parseColor("#2E2629"));
-        cancel.setBackgroundColor(Color.TRANSPARENT);
-        cancel.setOnClickListener(v -> {
-            rootFrame.removeView(overlay);
-            blurOverlay.setVisibility(View.GONE);
-        });
-        layout.addView(cancel);
-        overlay.addView(layout, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        rootFrame.addView(overlay, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-    }
 
     private void showLockTypeMenu() {
         boolean next = !isLockEnabled();
@@ -643,6 +522,9 @@ public class MainActivity extends Activity {
 
     private void applyToolbarTheme() {
         boolean dark = isDarkMode();
+        if (rootLayout != null) rootLayout.setBackgroundColor(dark ? Color.BLACK : Color.parseColor("#F7F9FC"));
+        if (rootFrame != null) rootFrame.setBackgroundColor(dark ? Color.BLACK : Color.WHITE);
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(dark ? Color.BLACK : Color.WHITE));
         toolbar.setBackgroundColor(dark ? Color.parseColor("#1E1A1C") : Color.WHITE);
         titleView.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
     }
@@ -702,14 +584,12 @@ public class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 view.setBackgroundColor(isDarkMode() ? Color.BLACK : Color.WHITE);
-                if (isDarkMode()) view.setAlpha(0f);
                 applyDarkModeToPage();
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 applyDarkModeToPage();
-                view.postDelayed(() -> view.setAlpha(1f), 80);
             }
         });
 
@@ -816,7 +696,7 @@ public class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus) showBlurOverlay();
-        else if (blurOverlay != null) blurOverlay.setVisibility(View.GONE);
+        else if (blurOverlay != null) { blurOverlay.removeCallbacks(blurRunnable); blurOverlay.setVisibility(View.GONE); }
     }
 
     @Override
@@ -829,26 +709,21 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    private final Runnable blurRunnable = () -> {
+        if (blurOverlay == null) return;
+        int res = getResources().getIdentifier(isDarkMode() ? "blur_dark" : "blur_light", "drawable", getPackageName());
+        if (res != 0) blurOverlay.setImageResource(res);
+        blurOverlay.setVisibility(View.VISIBLE);
+    };
+
     private void showBlurOverlay() {
-        if (!isBlurEnabled() || blurOverlay == null || rootFrame == null) return;
-        try {
-            int w = rootFrame.getWidth(), h = rootFrame.getHeight();
-            if (w <= 0 || h <= 0) return;
-            android.graphics.Bitmap full = android.graphics.Bitmap.createBitmap(
-                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas canvas = new android.graphics.Canvas(full);
-            rootFrame.draw(canvas);
-            int sw = Math.max(8, w / 24), sh = Math.max(8, h / 24);
-            android.graphics.Bitmap small = android.graphics.Bitmap.createScaledBitmap(full, sw, sh, true);
-            android.graphics.Bitmap blurred = android.graphics.Bitmap.createScaledBitmap(small, w, h, true);
-            blurOverlay.setImageBitmap(blurred);
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                blurOverlay.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
-                        60f, 60f, android.graphics.Shader.TileMode.CLAMP));
-            }
-            blurOverlay.setVisibility(View.VISIBLE);
-        } catch (Exception ignored) {
-        }
+        if (blurOverlay == null) return;
+        blurOverlay.removeCallbacks(blurRunnable);
+        blurRunnable.run();
+        if (true) return;
+        int res = getResources().getIdentifier(isDarkMode() ? "blur_dark" : "blur_light", "drawable", getPackageName());
+        if (res != 0) blurOverlay.setImageResource(res);
+        blurOverlay.setVisibility(View.VISIBLE);
     }
 
     @Override
@@ -876,7 +751,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (blurOverlay != null) blurOverlay.setVisibility(View.GONE);
+        if (blurOverlay != null) { blurOverlay.removeCallbacks(blurRunnable); blurOverlay.setVisibility(View.GONE); }
         if (webView != null) webView.onResume();
         if (isLockEnabled() && !unlocked && lockScreen != null
                 && lockScreen.getVisibility() != View.VISIBLE) {
