@@ -1,0 +1,670 @@
+package app.folio.viewer;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Environment;
+import android.view.Gravity;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+
+public class MainActivity extends Activity {
+    private static final String HOME_URL = "https://fantia.jp/";
+    private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final String PREFS = "folio_prefs";
+    private static final String KEY_DARK = "dark_mode";
+    private static final String KEY_LOCK = "lock_enabled";
+    private static final String UPDATE_API =
+            "https://api.github.com/repos/x4mberglow/folio/releases/latest";
+
+    private WebView webView;
+    private ProgressBar progressBar;
+    private LinearLayout toolbar;
+    private TextView titleView;
+    private FrameLayout contentFrame;
+    private LinearLayout lockScreen;
+    private ValueCallback<Uri[]> filePathCallback;
+    private SharedPreferences prefs;
+    private boolean unlocked = false;
+    private boolean authInProgress = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#F7F9FC"));
+
+        toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setPadding(dp(16), dp(8), dp(8), dp(8));
+        toolbar.setBackgroundColor(Color.WHITE);
+
+        titleView = new TextView(this);
+        titleView.setText("Folio");
+        titleView.setTextSize(17);
+        titleView.setTextColor(Color.parseColor("#2E2629"));
+        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        toolbar.addView(titleView, new LinearLayout.LayoutParams(0, dp(44), 1f));
+
+        Button homeButton = makeButton("ホーム");
+        homeButton.setOnClickListener(v -> webView.loadUrl(HOME_URL));
+        toolbar.addView(homeButton);
+
+        Button reloadButton = makeButton("更新");
+        reloadButton.setOnClickListener(v -> webView.reload());
+        toolbar.addView(reloadButton);
+
+        Button menuButton = makeButton("⋮");
+        menuButton.setTextSize(20);
+        menuButton.setOnClickListener(this::showMenu);
+        toolbar.addView(menuButton);
+
+        root.addView(toolbar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        root.addView(progressBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(3)));
+
+        contentFrame = new FrameLayout(this);
+        webView = new WebView(this);
+        contentFrame.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        lockScreen = buildLockScreen();
+        contentFrame.addView(lockScreen, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(contentFrame, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+
+        setupWebView();
+        setupLongPressMenu();
+        applyToolbarTheme();
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(HOME_URL);
+        }
+
+        if (isLockEnabled()) {
+            showLock();
+        } else {
+            unlocked = true;
+            lockScreen.setVisibility(View.GONE);
+        }
+    }
+
+    private LinearLayout buildLockScreen() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setGravity(Gravity.CENTER);
+        layout.setBackgroundColor(Color.WHITE);
+        layout.setPadding(dp(32), dp(32), dp(32), dp(32));
+
+        TextView label = new TextView(this);
+        label.setText("Folio");
+        label.setTextSize(28);
+        label.setTextColor(Color.parseColor("#2E2629"));
+        label.setTypeface(null, android.graphics.Typeface.BOLD);
+        label.setGravity(Gravity.CENTER);
+        layout.addView(label);
+
+        TextView sub = new TextView(this);
+        sub.setText("ロックされています");
+        sub.setTextSize(14);
+        sub.setTextColor(Color.parseColor("#8A7F85"));
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(8), 0, dp(24));
+        layout.addView(sub);
+
+        Button unlockButton = new Button(this);
+        unlockButton.setText("ロック解除");
+        unlockButton.setTextColor(Color.parseColor("#E75480"));
+        unlockButton.setBackgroundColor(Color.TRANSPARENT);
+        unlockButton.setOnClickListener(v -> authenticate());
+        layout.addView(unlockButton);
+        return layout;
+    }
+
+    private Button makeButton(String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setTextSize(13);
+        button.setTextColor(Color.parseColor("#E75480"));
+        button.setBackgroundColor(Color.TRANSPARENT);
+        button.setPadding(dp(10), 0, dp(10), 0);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        return button;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    // ---------- Lock ----------
+
+    private boolean isLockEnabled() {
+        return prefs.getBoolean(KEY_LOCK, false);
+    }
+
+    private void showLock() {
+        unlocked = false;
+        lockScreen.setVisibility(View.VISIBLE);
+        webView.setVisibility(View.INVISIBLE);
+        authenticate();
+    }
+
+    private void unlock() {
+        unlocked = true;
+        authInProgress = false;
+        lockScreen.setVisibility(View.GONE);
+        webView.setVisibility(View.VISIBLE);
+    }
+
+    private void authenticate() {
+        if (authInProgress || unlocked) return;
+        if (Build.VERSION.SDK_INT < 28) {
+            unlock();
+            return;
+        }
+        BiometricManager manager = (BiometricManager) getSystemService(BIOMETRIC_SERVICE);
+        int can = manager != null ? manager.canAuthenticate() : BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE;
+        if (can != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "生体認証が使えないためロックを解除しました", Toast.LENGTH_SHORT).show();
+            unlock();
+            return;
+        }
+        authInProgress = true;
+        BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                .setTitle("Folioのロック解除")
+                .setSubtitle("生体認証で確認してください");
+        if (Build.VERSION.SDK_INT >= 30) {
+            builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        } else {
+            builder.setNegativeButton("キャンセル", getMainExecutor(), (dialog, which) -> {
+                authInProgress = false;
+            });
+        }
+        BiometricPrompt prompt = builder.build();
+        prompt.authenticate(new CancellationSignal(), getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                        unlock();
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, CharSequence errString) {
+                        authInProgress = false;
+                    }
+                });
+    }
+
+    // ---------- Menu / dark mode ----------
+
+    private void showMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, 3, 2, isDarkMode() ? "ダークモード: オン" : "ダークモード: オフ");
+        menu.getMenu().add(0, 4, 3, isLockEnabled() ? "生体認証ロック: オン" : "生体認証ロック: オフ");
+        menu.getMenu().add(0, 5, 4, "アップデートを確認");
+        menu.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 3:
+                    setDarkMode(!isDarkMode());
+                    return true;
+                case 4:
+                    boolean next = !isLockEnabled();
+                    prefs.edit().putBoolean(KEY_LOCK, next).apply();
+                    Toast.makeText(this, next ? "生体認証ロックを有効にしました" : "生体認証ロックを無効にしました",
+                            Toast.LENGTH_SHORT).show();
+                    return true;
+                case 5:
+                    checkForUpdate();
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        menu.show();
+    }
+
+
+
+
+    // ---------- Long-press image menu ----------
+
+    private void setupLongPressMenu() {
+        webView.setOnLongClickListener(v -> {
+            WebView.HitTestResult result = webView.getHitTestResult();
+            int type = result.getType();
+            String extra = result.getExtra();
+            if ((type == WebView.HitTestResult.IMAGE_TYPE
+                    || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE)
+                    && extra != null) {
+                showImageMenu(extra);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    private void showImageMenu(String imageUrl) {
+        String[] items = {"画像を保存", "画像のURLをコピー", "画像を開く"};
+        new AlertDialog.Builder(this)
+                .setItems(items, (dialog, which) -> {
+                    switch (which) {
+                        case 0:
+                            downloadFile(imageUrl, null, null);
+                            break;
+                        case 1:
+                            ClipboardManager clipboard = (ClipboardManager)
+                                    getSystemService(Context.CLIPBOARD_SERVICE);
+                            clipboard.setPrimaryClip(
+                                    ClipData.newPlainText("image", imageUrl));
+                            Toast.makeText(this, "URLをコピーしました",
+                                    Toast.LENGTH_SHORT).show();
+                            break;
+                        case 2:
+                            webView.loadUrl(imageUrl);
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    private void downloadFile(String url, String contentDisposition, String mimeType) {
+        try {
+            String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            if (mimeType != null) request.setMimeType(mimeType);
+            String cookies = CookieManager.getInstance().getCookie(url);
+            if (cookies != null) request.addRequestHeader("Cookie", cookies);
+            request.addRequestHeader("User-Agent",
+                    webView.getSettings().getUserAgentString());
+            request.setTitle(fileName);
+            request.setDescription("Fantiaからダウンロード中");
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, fileName);
+            DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            manager.enqueue(request);
+            Toast.makeText(this, "ダウンロードを開始しました", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "ダウンロードできませんでした", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // ---------- Update check ----------
+
+    private void checkForUpdate() {
+        Toast.makeText(this, "アップデートを確認しています…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(UPDATE_API).openConnection();
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "Folio");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(10000);
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line);
+                }
+                JSONObject release = new JSONObject(sb.toString());
+                String tag = release.optString("tag_name", "").replaceFirst("^v", "");
+                String apkUrl = null;
+                JSONArray assets = release.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject asset = assets.getJSONObject(i);
+                        if (asset.optString("name", "").endsWith(".apk")) {
+                            apkUrl = asset.optString("browser_download_url", null);
+                            break;
+                        }
+                    }
+                }
+                String current = getPackageManager()
+                        .getPackageInfo(getPackageName(), 0).versionName;
+                final String latest = tag;
+                final String url = apkUrl;
+                runOnUiThread(() -> {
+                    if (url == null || latest.isEmpty()) {
+                        Toast.makeText(this, "更新情報を取得できませんでした",
+                                Toast.LENGTH_SHORT).show();
+                    } else if (compareVersions(latest, current) > 0) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("アップデートがあります")
+                                .setMessage("新しいバージョン v" + latest
+                                        + " が公開されています。\n現在: v" + current)
+                                .setPositiveButton("更新する",
+                                        (d, w) -> downloadAndInstall(url))
+                                .setNegativeButton("あとで", null)
+                                .show();
+                    } else {
+                        Toast.makeText(this, "最新バージョンです (v" + current + ")",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "アップデート確認に失敗しました", Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
+    private int compareVersions(String a, String b) {
+        String[] pa = a.split("\\.");
+        String[] pb = b.split("\\.");
+        int len = Math.max(pa.length, pb.length);
+        for (int i = 0; i < len; i++) {
+            int va = i < pa.length ? parseIntSafe(pa[i]) : 0;
+            int vb = i < pb.length ? parseIntSafe(pb[i]) : 0;
+            if (va != vb) return Integer.compare(va, vb);
+        }
+        return 0;
+    }
+
+    private int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s.replaceAll("[^0-9]", ""));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private void downloadAndInstall(String url) {
+        Toast.makeText(this, "ダウンロードしています…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestProperty("User-Agent", "Folio");
+                conn.setInstanceFollowRedirects(true);
+                File apk = new File(getCacheDir(), "update.apk");
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(apk)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                }
+                runOnUiThread(() -> {
+                    Uri uri = Uri.parse("content://" + getPackageName()
+                            + ".updateprovider/update.apk");
+                    Intent intent = new Intent(Intent.ACTION_VIEW);
+                    intent.setDataAndType(uri, "application/vnd.android.package-archive");
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(intent);
+                    } catch (ActivityNotFoundException e) {
+                        Toast.makeText(this, "インストーラーを開けませんでした",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "ダウンロードに失敗しました", Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
+    private boolean isDarkMode() {
+        return prefs.getBoolean(KEY_DARK, false);
+    }
+
+    private void setDarkMode(boolean dark) {
+        prefs.edit().putBoolean(KEY_DARK, dark).apply();
+        applyToolbarTheme();
+        applyDarkModeToPage();
+    }
+
+    private void applyToolbarTheme() {
+        boolean dark = isDarkMode();
+        toolbar.setBackgroundColor(dark ? Color.parseColor("#1E1A1C") : Color.WHITE);
+        titleView.setTextColor(dark ? Color.WHITE : Color.parseColor("#2E2629"));
+    }
+
+    private void applyDarkModeToPage() {
+        if (webView == null) return;
+        String css = isDarkMode()
+                ? "html{background:#121212!important;filter:invert(1) hue-rotate(180deg);}"
+                        + "img,video,canvas{filter:invert(1) hue-rotate(180deg);}"
+                : "";
+        String js = "(function(){var id='folio-dark';var el=document.getElementById(id);"
+                + "if(!el){el=document.createElement('style');el.id=id;"
+                + "document.head.appendChild(el);}el.textContent='" + css + "';})();";
+        webView.evaluateJavascript(js, null);
+    }
+
+    // ---------- WebView ----------
+
+    private void setupWebView() {
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setSupportZoom(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setSafeBrowsingEnabled(true);
+
+        String userAgent = settings.getUserAgentString();
+        if (userAgent != null) {
+            settings.setUserAgentString(userAgent.replace("; wv", ""));
+        }
+
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, true);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return handleUrl(request.getUrl());
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return handleUrl(Uri.parse(url));
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                applyDarkModeToPage();
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progressBar.setProgress(newProgress);
+                progressBar.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                Intent intent = params.createIntent();
+                try {
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                } catch (ActivityNotFoundException e) {
+                    filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "ファイル選択アプリが見つかりません", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        webView.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent, String contentDisposition,
+                                        String mimeType, long contentLength) {
+                try {
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                    DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+                    request.setMimeType(mimeType);
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null) {
+                        request.addRequestHeader("Cookie", cookies);
+                    }
+                    request.addRequestHeader("User-Agent", userAgent);
+                    request.setTitle(fileName);
+                    request.setDescription("Fantiaからダウンロード中");
+                    request.setNotificationVisibility(
+                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                    DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                    manager.enqueue(request);
+                    Toast.makeText(MainActivity.this, "ダウンロードを開始しました", Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "ダウンロードできませんでした", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private boolean handleUrl(Uri uri) {
+        if (uri == null) return false;
+        String scheme = uri.getScheme();
+        if ("http".equals(scheme) || "https".equals(scheme)) {
+            String host = uri.getHost();
+            if (host != null && (host.equals("fantia.jp") || host.endsWith(".fantia.jp"))) {
+                return false;
+            }
+            openExternal(uri);
+            return true;
+        }
+        openExternal(uri);
+        return true;
+    }
+
+    private void openExternal(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "開けるアプリが見つかりません", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
+            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!unlocked) {
+            super.onBackPressed();
+        } else if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (webView != null) webView.saveState(outState);
+    }
+
+    @Override
+    protected void onPause() {
+        CookieManager.getInstance().flush();
+        if (webView != null) webView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (isLockEnabled() && !isChangingConfigurations()) {
+            unlocked = false;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.onResume();
+        if (isLockEnabled() && !unlocked && lockScreen != null
+                && lockScreen.getVisibility() != View.VISIBLE) {
+            showLock();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (webView != null) {
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
+}
