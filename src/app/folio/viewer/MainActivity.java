@@ -3,12 +3,18 @@ package app.folio.viewer;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.PictureInPictureParams;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.util.Rational;
+import android.webkit.JavascriptInterface;
 import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
@@ -71,6 +77,10 @@ public class MainActivity extends Activity {
     private FrameLayout rootFrame;
     private LinearLayout rootLayout;
     private ValueCallback<Uri[]> filePathCallback;
+    private View customView;
+    private WebChromeClient.CustomViewCallback customViewCallback;
+    private int originalOrientation;
+    private int originalSystemUiVisibility;
     private SharedPreferences prefs;
     private boolean unlocked = false;
     private boolean authInProgress = false;
@@ -238,6 +248,7 @@ public class MainActivity extends Activity {
     }
 
     private void showLock() {
+        exitCustomView();
         unlocked = false;
         applyLockTheme();
         lockScreen.setVisibility(View.VISIBLE);
@@ -682,6 +693,17 @@ private void promptPin(boolean setting) {
             settings.setUserAgentString(userAgent.replace("; wv", ""));
         }
 
+        // WebView does not expose the web Picture-in-Picture API, so bridge
+        // requestPictureInPicture() calls to the activity PiP mode.
+        webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void enter(int width, int height) {
+                runOnUiThread(() -> enterPictureInPictureMode(width, height));
+            }
+        }, "FolioPip");
+        setPictureInPictureParams(new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(16, 9)).build());
+
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
         cookieManager.setAcceptThirdPartyCookies(webView, true);
@@ -708,6 +730,7 @@ private void promptPin(boolean setting) {
             @Override
             public void onPageFinished(WebView view, String url) {
                 applyDarkModeToPage();
+                injectPictureInPictureShim();
             }
         });
 
@@ -716,6 +739,41 @@ private void promptPin(boolean setting) {
             public void onProgressChanged(WebView view, int newProgress) {
                 progressBar.setProgress(newProgress);
                 progressBar.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+            }
+
+            // HTML5 video fullscreen: without these callbacks the fullscreen
+            // button in the video controls does nothing in a WebView.
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (customView != null) {
+                    callback.onCustomViewHidden();
+                    return;
+                }
+                customView = view;
+                customViewCallback = callback;
+                originalOrientation = getRequestedOrientation();
+                originalSystemUiVisibility =
+                        getWindow().getDecorView().getSystemUiVisibility();
+                view.setBackgroundColor(Color.BLACK);
+                rootFrame.addView(view, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT));
+                // Keep the privacy blur above the video for the recents screen.
+                if (blurOverlay != null) blurOverlay.bringToFront();
+                rootLayout.setVisibility(View.GONE);
+                getWindow().getDecorView().setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                exitCustomView();
             }
 
             @Override
@@ -765,6 +823,88 @@ private void promptPin(boolean setting) {
         });
     }
 
+    private void exitCustomView() {
+        if (customView == null) return;
+        View view = customView;
+        WebChromeClient.CustomViewCallback callback = customViewCallback;
+        customView = null;
+        customViewCallback = null;
+        rootFrame.removeView(view);
+        rootLayout.setVisibility(View.VISIBLE);
+        getWindow().getDecorView().setSystemUiVisibility(originalSystemUiVisibility);
+        setRequestedOrientation(originalOrientation);
+        if (callback != null) callback.onCustomViewHidden();
+    }
+
+    private void injectPictureInPictureShim() {
+        if (webView == null) return;
+        String js = "(function(){if(window.__folioPip)return;window.__folioPip=1;"
+                + "try{Object.defineProperty(document,'pictureInPictureEnabled',"
+                + "{get:function(){return true;}});}catch(e){}"
+                + "HTMLVideoElement.prototype.requestPictureInPicture=function(){"
+                + "FolioPip.enter(this.videoWidth||16,this.videoHeight||9);"
+                + "return Promise.resolve({width:320,height:180,"
+                + "addEventListener:function(){},removeEventListener:function(){}});};"
+                + "document.exitPictureInPicture=function(){return Promise.resolve();};"
+                + "})();";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void enterPictureInPictureMode(int width, int height) {
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            Toast.makeText(this, "この端末ではPiPを使えません", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (width <= 0 || height <= 0) { width = 16; height = 9; }
+        // PiP aspect ratio must stay within roughly 0.42..2.39.
+        double ratio = (double) width / height;
+        Rational aspect = ratio > 2.39 ? new Rational(239, 100)
+                : ratio < 0.42 ? new Rational(42, 100)
+                : new Rational(width, height);
+        try {
+            enterPictureInPictureMode(new PictureInPictureParams.Builder()
+                    .setAspectRatio(aspect).build());
+        } catch (IllegalStateException e) {
+            Toast.makeText(this, "PiPを開始できませんでした", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode,
+                                              Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        if (isInPictureInPictureMode) {
+            toolbar.setVisibility(View.GONE);
+            progressBar.setVisibility(View.GONE);
+            if (blurOverlay != null) blurOverlay.setVisibility(View.GONE);
+            // Fill the PiP window with the video instead of the whole page.
+            String js = "(function(){var vs=[].slice.call(document.querySelectorAll('video'));"
+                    + "var v=vs.filter(function(x){return !x.paused;})[0]||vs[0];"
+                    + "if(!v)return;v.setAttribute('data-folio-pip','1');"
+                    + "var s=document.getElementById('folio-pip');"
+                    + "if(!s){s=document.createElement('style');s.id='folio-pip';"
+                    + "document.head.appendChild(s);}"
+                    + "s.textContent='video[data-folio-pip]{position:fixed!important;"
+                    + "inset:0!important;width:100%!important;height:100%!important;"
+                    + "max-width:none!important;max-height:none!important;"
+                    + "object-fit:contain!important;background:#000!important;"
+                    + "z-index:2147483647!important;}"
+                    + "html,body{overflow:hidden!important;background:#000!important;}';"
+                    + "v.scrollIntoView();})()";
+            webView.evaluateJavascript(js, null);
+        } else {
+            if (unlocked) {
+                toolbar.setVisibility(View.VISIBLE);
+                progressBar.setVisibility(View.VISIBLE);
+            }
+            String js = "(function(){var s=document.getElementById('folio-pip');"
+                    + "if(s)s.remove();"
+                    + "[].forEach.call(document.querySelectorAll('video[data-folio-pip]'),"
+                    + "function(v){v.removeAttribute('data-folio-pip');});})()";
+            if (webView != null) webView.evaluateJavascript(js, null);
+        }
+    }
+
     private boolean handleUrl(Uri uri) {
         if (uri == null) return false;
         String scheme = uri.getScheme();
@@ -800,7 +940,9 @@ private void promptPin(boolean setting) {
 
     @Override
     public void onBackPressed() {
-        if (!unlocked) {
+        if (customView != null) {
+            exitCustomView();
+        } else if (!unlocked) {
             super.onBackPressed();
         } else if (webView != null && webView.canGoBack()) {
             webView.goBack();
@@ -835,7 +977,7 @@ private void promptPin(boolean setting) {
     };
 
     private void showBlurOverlay() {
-        if (blurOverlay == null) return;
+        if (blurOverlay == null || isInPictureInPictureMode()) return;
         blurOverlay.removeCallbacks(blurRunnable);
         blurRunnable.run();
         if (true) return;
@@ -854,14 +996,15 @@ private void promptPin(boolean setting) {
     protected void onPause() {
         showBlurOverlay();
         CookieManager.getInstance().flush();
-        if (webView != null) webView.onPause();
+        if (webView != null && !isInPictureInPictureMode()) webView.onPause();
         super.onPause();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        if (isLockEnabled() && !isChangingConfigurations()) {
+        if (isLockEnabled() && !isChangingConfigurations()
+                && !isInPictureInPictureMode()) {
             unlocked = false;
         }
     }
@@ -871,7 +1014,8 @@ private void promptPin(boolean setting) {
         super.onResume();
         if (blurOverlay != null) { blurOverlay.removeCallbacks(blurRunnable); blurOverlay.setVisibility(View.GONE); }
         if (webView != null) webView.onResume();
-        if (isLockEnabled() && !unlocked && lockScreen != null
+        if (isLockEnabled() && !unlocked && !isInPictureInPictureMode()
+                && lockScreen != null
                 && lockScreen.getVisibility() != View.VISIBLE) {
             showLock();
         }
